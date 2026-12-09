@@ -147,6 +147,74 @@ fun EngineSetupScreen(
             }
         }
 
+        // 2b. One-Tap Galaxy Z Fold 6 Optimizer (pushes directly via BigMoeOnEdge PUT /api/config)
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            color = StudioColors.Surface,
+            border = BorderStroke(1.dp, StudioColors.Amber.copy(alpha = 0.45f)),
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "GALAXY Z FOLD 6 ENGINE OPTIMIZER (ONE-TAP)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StudioColors.Amber,
+                )
+                Text(
+                    text = "Trims default 16K context & 8 checkpoints (546 MiB) inside BigMoeOnEdge directly via API to reclaim ~600–700 MiB for Expert Cache + double-buffered HTP0 Hexagon NPU prefill slots, and caps vision tokens so photos prefill in seconds.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = StudioColors.TextSecondary,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = {
+                            viewModel.applyFold6EnginePreset(
+                                ctxSize = 8192,
+                                ctxCheckpoints = 2,
+                                imageMaxTokens = 512,
+                                imageLongEdgePx = 768,
+                                presetLabel = "Fold 6 Balanced (8K / 2 ckpt / 512 img tok)",
+                            )
+                        },
+                        enabled = status.reachable && !state.isCheckingServer,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = StudioColors.Amber),
+                    ) {
+                        Text("Balanced (8K)", style = MaterialTheme.typography.labelSmall)
+                    }
+                    Button(
+                        onClick = {
+                            viewModel.applyFold6EnginePreset(
+                                ctxSize = 6144,
+                                ctxCheckpoints = 1,
+                                imageMaxTokens = 384,
+                                imageLongEdgePx = 512,
+                                presetLabel = "Fold 6 Max Speed (6K / 1 ckpt / 384 img tok)",
+                            )
+                        },
+                        enabled = status.reachable && !state.isCheckingServer,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = StudioColors.Cyan),
+                    ) {
+                        Text("Max Speed (6K)", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+                androidx.compose.material3.OutlinedButton(
+                    onClick = { viewModel.resetFold6EnginePreset() },
+                    enabled = status.reachable && !state.isCheckingServer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Reset BigMoeOnEdge Defaults", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+
         // 3. Fold 6 Performance & Reasoning Tuning
         Surface(
             modifier = Modifier.fillMaxWidth(),

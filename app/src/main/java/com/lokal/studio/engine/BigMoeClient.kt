@@ -160,6 +160,101 @@ class BigMoeClient(
     }
 
     /**
+     * Pushes Galaxy Z Fold 6 tuned memory/vision parameters (`ctx-size`, `ctx-checkpoints`,
+     * `image-max-tokens`) to BigMoeOnEdge via `PUT /api/config`, then triggers a session reload
+     * (`POST /api/session/load`) so `--auto` re-plans with the reclaimed RAM for Expert Cache
+     * and double-buffered `HTP0` Hexagon NPU prefill slots.
+     */
+    suspend fun applyFold6Config(
+        config: EngineConfig,
+        ctxSize: Int,
+        ctxCheckpoints: Int,
+        imageMaxTokens: Int,
+        reloadSession: Boolean = true,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = buildJsonObject {
+                put(
+                    "values",
+                    buildJsonObject {
+                        put("ctx-size", ctxSize)
+                        put("ctx-checkpoints", ctxCheckpoints)
+                        put("image-max-tokens", imageMaxTokens)
+                    },
+                )
+            }
+            val putReq = Request.Builder()
+                .url("${config.normalizedBaseUrl}/api/config")
+                .applyAuth(config)
+                .put(payload.toString().toRequestBody(jsonMediaType))
+                .build()
+
+            httpClient.newCall(putReq).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    error(extractErrorMessage(body) ?: "PUT /api/config failed (HTTP ${resp.code})")
+                }
+            }
+
+            if (reloadSession) {
+                val loadReq = Request.Builder()
+                    .url("${config.normalizedBaseUrl}/api/session/load")
+                    .applyAuth(config)
+                    .post("{}".toRequestBody(jsonMediaType))
+                    .build()
+                httpClient.newCall(loadReq).execute().use { resp ->
+                    if (!resp.isSuccessful && resp.code != 202) {
+                        val body = resp.body?.string().orEmpty()
+                        error(extractErrorMessage(body) ?: "POST /api/session/load failed (HTTP ${resp.code})")
+                    }
+                }
+            }
+            "Applied ctx=$ctxSize, checkpoints=$ctxCheckpoints, image-tokens=$imageMaxTokens (re-planning on Fold 6...)"
+        }
+    }
+
+    /** Resets Fold 6 overrides (`ctx-size`, `ctx-checkpoints`, `image-max-tokens`) back to BigMoeOnEdge defaults. */
+    suspend fun resetFold6Config(
+        config: EngineConfig,
+        reloadSession: Boolean = true,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = buildJsonObject {
+                put(
+                    "reset",
+                    buildJsonArray {
+                        add(JsonPrimitive("ctx-size"))
+                        add(JsonPrimitive("ctx-checkpoints"))
+                        add(JsonPrimitive("image-max-tokens"))
+                    },
+                )
+            }
+            val putReq = Request.Builder()
+                .url("${config.normalizedBaseUrl}/api/config")
+                .applyAuth(config)
+                .put(payload.toString().toRequestBody(jsonMediaType))
+                .build()
+
+            httpClient.newCall(putReq).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    error(extractErrorMessage(body) ?: "PUT /api/config reset failed (HTTP ${resp.code})")
+                }
+            }
+
+            if (reloadSession) {
+                val loadReq = Request.Builder()
+                    .url("${config.normalizedBaseUrl}/api/session/load")
+                    .applyAuth(config)
+                    .post("{}".toRequestBody(jsonMediaType))
+                    .build()
+                httpClient.newCall(loadReq).execute().close()
+            }
+            "Reset BigMoeOnEdge settings to defaults"
+        }
+    }
+
+    /**
      * Streams a chat completion from BigMoeOnEdge /v1/chat/completions.
      * Supports interleaved image parts (up to 8 per user message) and KV-prefix reuse across turns.
      */

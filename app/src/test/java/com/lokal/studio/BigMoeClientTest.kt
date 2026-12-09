@@ -140,6 +140,36 @@ class BigMoeClientTest {
     }
 
     @Test
+    fun applyFold6ConfigSendsConfigPutAndReloadPost() = runTest {
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"valid":true}"""))
+        server.enqueue(MockResponse().setResponseCode(202).setBody("""{"state":"planning"}"""))
+        val cfg = EngineConfig(baseUrl = server.url("/").toString(), apiKey = "fold6-key")
+
+        val result = client.applyFold6Config(
+            config = cfg,
+            ctxSize = 8192,
+            ctxCheckpoints = 2,
+            imageMaxTokens = 512,
+            reloadSession = true,
+        )
+        assertTrue(result.isSuccess)
+
+        val putReq = server.takeRequest()
+        assertEquals("PUT", putReq.method)
+        assertEquals("/api/config", putReq.path)
+        assertEquals("Bearer fold6-key", putReq.getHeader("Authorization"))
+        val putBody = putReq.body.readUtf8()
+        assertTrue(putBody.contains("\"ctx-size\":8192"))
+        assertTrue(putBody.contains("\"ctx-checkpoints\":2"))
+        assertTrue(putBody.contains("\"image-max-tokens\":512"))
+
+        val loadReq = server.takeRequest()
+        assertEquals("POST", loadReq.method)
+        assertEquals("/api/session/load", loadReq.path)
+        assertTrue(loadReq.getHeader("Content-Type")!!.startsWith("application/json"))
+    }
+
+    @Test
     fun winnerLoggerRoundTripsJsonlRecords() = runTest {
         val tempFile = File.createTempFile("lokal_winners_", ".jsonl").apply { deleteOnExit() }
         tempFile.delete()

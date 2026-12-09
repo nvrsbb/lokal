@@ -239,6 +239,56 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /** Pushes Fold 6 tuned ctx/checkpoint/image-token values to BigMoeOnEdge and reloads session. */
+    fun applyFold6EnginePreset(
+        ctxSize: Int,
+        ctxCheckpoints: Int,
+        imageMaxTokens: Int,
+        imageLongEdgePx: Int,
+        presetLabel: String,
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCheckingServer = true) }
+            updateConfig { it.copy(imageMaxLongEdge = imageLongEdgePx) }
+            val res = client.applyFold6Config(
+                config = _uiState.value.config,
+                ctxSize = ctxSize,
+                ctxCheckpoints = ctxCheckpoints,
+                imageMaxTokens = imageMaxTokens,
+                reloadSession = true,
+            )
+            val status = client.fetchServerStatus(_uiState.value.config)
+            _uiState.update {
+                it.copy(
+                    serverStatus = status,
+                    isCheckingServer = false,
+                    toastMessage = res.fold(
+                        onSuccess = { "$presetLabel applied — BigMoeOnEdge is re-planning with extra Expert Cache" },
+                        onFailure = { err -> "Preset failed: ${err.message}" },
+                    ),
+                )
+            }
+        }
+    }
+
+    fun resetFold6EnginePreset() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCheckingServer = true) }
+            val res = client.resetFold6Config(config = _uiState.value.config, reloadSession = true)
+            val status = client.fetchServerStatus(_uiState.value.config)
+            _uiState.update {
+                it.copy(
+                    serverStatus = status,
+                    isCheckingServer = false,
+                    toastMessage = res.fold(
+                        onSuccess = { it },
+                        onFailure = { err -> "Reset failed: ${err.message}" },
+                    ),
+                )
+            }
+        }
+    }
+
     /** Adds picked images or videos into the Studio reference rack and extracts thumbnails/keyframes immediately. */
     fun addReferenceUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
