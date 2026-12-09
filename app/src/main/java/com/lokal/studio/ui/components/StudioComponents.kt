@@ -17,22 +17,27 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.CircularProgressIndicator
@@ -47,7 +52,9 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -62,6 +69,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import com.lokal.studio.model.AssetKind
 import com.lokal.studio.model.EncodedFrame
 import com.lokal.studio.model.MediaAsset
@@ -570,7 +578,40 @@ fun PrefillTelemetryCard(
     promptTokens: Int,
     completionTokens: Int,
     modifier: Modifier = Modifier,
+    livePhase: String = "",
+    runStartedEpochMs: Long = 0L,
+    lastEventEpochMs: Long = 0L,
+    engineLogs: List<String> = emptyList(),
+    onCopyLogs: ((String) -> Unit)? = null,
 ) {
+    val isBusy = stage == PipelineStage.INGESTING ||
+        stage == PipelineStage.STAGE2_ASSESSMENT ||
+        stage == PipelineStage.STAGE3_COMPILE ||
+        stage == PipelineStage.STAGE4_QA
+
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(isBusy, runStartedEpochMs) {
+        while (isBusy) {
+            nowMs = System.currentTimeMillis()
+            delay(1000L)
+        }
+        nowMs = System.currentTimeMillis()
+    }
+
+    var logsExpanded by remember { mutableStateOf(false) }
+
+    val elapsedSec = if (runStartedEpochMs > 0L) {
+        val endMs = if (isBusy) nowMs else maxOf(lastEventEpochMs, runStartedEpochMs)
+        ((endMs - runStartedEpochMs) / 1000L).coerceAtLeast(0L)
+    } else {
+        0L
+    }
+    val sinceLastEventSec = if (isBusy && lastEventEpochMs > 0L) {
+        ((nowMs - lastEventEpochMs) / 1000L).coerceAtLeast(0L)
+    } else {
+        0L
+    }
+
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(10.dp),
@@ -581,25 +622,54 @@ fun PrefillTelemetryCard(
             modifier = Modifier.padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            // Top row: Stage label + live heartbeat dot + elapsed time + metrics
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = stage.label.uppercase(),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = when (stage) {
-                        PipelineStage.COMPLETED -> StudioColors.Emerald
-                        PipelineStage.ERROR -> StudioColors.Rose
-                        PipelineStage.IDLE -> StudioColors.TextSecondary
-                        else -> StudioColors.Amber
-                    },
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    if (isBusy) {
+                        val pulseColor = if (sinceLastEventSec <= 8L) StudioColors.Emerald else StudioColors.Amber
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(pulseColor),
+                        )
+                    }
+                    Text(
+                        text = stage.label.uppercase(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = when (stage) {
+                            PipelineStage.COMPLETED -> StudioColors.Emerald
+                            PipelineStage.ERROR -> StudioColors.Rose
+                            PipelineStage.IDLE -> StudioColors.TextSecondary
+                            else -> StudioColors.Amber
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (runStartedEpochMs > 0L && (isBusy || stage == PipelineStage.COMPLETED)) {
+                        Text(
+                            text = formatDurationClock(elapsedSec),
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = if (isBusy) StudioColors.TextPrimary else StudioColors.TextSecondary,
+                        )
+                    }
                     if (prefill.cache > 0 && prefill.total > 0) {
                         Text(
-                            text = "KV HIT ${prefill.cacheHitPercent}%",
+                            text = "KV ${prefill.cacheHitPercent}%",
                             style = MaterialTheme.typography.labelSmall,
                             color = StudioColors.Emerald,
                         )
@@ -621,36 +691,175 @@ fun PrefillTelemetryCard(
                 }
             }
 
-            if (prefill.total > 0) {
-                LinearProgressIndicator(
-                    progress = { prefill.fraction },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(5.dp)
-                        .clip(RoundedCornerShape(3.dp)),
-                    color = StudioColors.Cyan,
-                    trackColor = StudioColors.SurfaceElevated,
-                )
+            // Progress bar: determinate during active prefill, animated indeterminate during decode!
+            when {
+                isBusy && prefill.total > 0 && prefill.fraction < 1f -> {
+                    LinearProgressIndicator(
+                        progress = { prefill.fraction },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = StudioColors.Cyan,
+                        trackColor = StudioColors.SurfaceElevated,
+                    )
+                }
+                isBusy -> {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = if (livePhase.startsWith("Thinking")) StudioColors.Cyan else StudioColors.Amber,
+                        trackColor = StudioColors.SurfaceElevated,
+                    )
+                }
+                stage == PipelineStage.COMPLETED -> {
+                    LinearProgressIndicator(
+                        progress = { 1f },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = StudioColors.Emerald,
+                        trackColor = StudioColors.SurfaceElevated,
+                    )
+                }
+            }
+
+            // Live phase + heartbeat age line
+            val statusDetail = buildString {
+                if (livePhase.isNotBlank()) {
+                    append(livePhase)
+                } else if (prefill.total > 0) {
+                    append("Prefill ${prefill.cache + prefill.processed}/${prefill.total} tokens")
+                    if (prefill.cache > 0) append(" (${prefill.cache} cached)")
+                }
+                if (isBusy && lastEventEpochMs > 0L) {
+                    if (isNotEmpty()) append(" · ")
+                    if (sinceLastEventSec <= 2L) {
+                        append("LIVE")
+                    } else {
+                        append("last event ${sinceLastEventSec}s ago")
+                    }
+                }
+            }
+            if (statusDetail.isNotBlank()) {
                 Text(
-                    text = "Prefill ${prefill.cache + prefill.processed}/${prefill.total} tokens" +
-                        if (prefill.cache > 0) " (${prefill.cache} cached)" else "",
+                    text = statusDetail,
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                    color = StudioColors.TextSecondary,
+                    color = if (isBusy && sinceLastEventSec > 8L) StudioColors.Amber else StudioColors.TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
-            } else if (stage == PipelineStage.INGESTING || stage == PipelineStage.STAGE2_ASSESSMENT ||
-                stage == PipelineStage.STAGE3_COMPILE || stage == PipelineStage.STAGE4_QA
-            ) {
-                LinearProgressIndicator(
+            }
+
+            // Live Engine Activity Log drawer (shows latest line even when collapsed)
+            if (engineLogs.isNotEmpty()) {
+                Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(3.dp)),
-                    color = StudioColors.Amber,
-                    trackColor = StudioColors.SurfaceElevated,
-                )
+                        .clickable { logsExpanded = !logsExpanded },
+                    shape = RoundedCornerShape(7.dp),
+                    color = StudioColors.Canvas,
+                    border = BorderStroke(1.dp, StudioColors.Border),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Terminal,
+                                    contentDescription = null,
+                                    tint = StudioColors.Cyan,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = if (logsExpanded) {
+                                        "ENGINE LOG (${engineLogs.size})"
+                                    } else {
+                                        engineLogs.last()
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.sp,
+                                    ),
+                                    color = if (logsExpanded) StudioColors.Cyan else StudioColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                if (logsExpanded && onCopyLogs != null) {
+                                    Icon(
+                                        imageVector = Icons.Default.ContentCopy,
+                                        contentDescription = "Copy engine log",
+                                        tint = StudioColors.TextSecondary,
+                                        modifier = Modifier
+                                            .size(15.dp)
+                                            .clickable { onCopyLogs(engineLogs.joinToString("\n")) },
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                }
+                                Text(
+                                    text = if (logsExpanded) "Hide" else "Logs (${engineLogs.size})",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                    color = StudioColors.Cyan,
+                                )
+                                Icon(
+                                    imageVector = if (logsExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                    contentDescription = null,
+                                    tint = StudioColors.TextSecondary,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
+
+                        if (logsExpanded) {
+                            val logScroll = rememberScrollState()
+                            LaunchedEffect(engineLogs.size) {
+                                logScroll.animateScrollTo(logScroll.maxValue)
+                            }
+                            SelectionContainer {
+                                Text(
+                                    text = engineLogs.joinToString("\n"),
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.5.sp,
+                                        lineHeight = 14.sp,
+                                    ),
+                                    color = StudioColors.TextSecondary,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 170.dp)
+                                        .verticalScroll(logScroll),
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
+}
+
+private fun formatDurationClock(totalSec: Long): String {
+    val mins = totalSec / 60L
+    val secs = totalSec % 60L
+    return String.format(Locale.US, "%02d:%02d", mins, secs)
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -750,6 +959,7 @@ fun CollapsibleThinkingPanel(
     title: String,
     reasoningText: String,
     modifier: Modifier = Modifier,
+    isStreaming: Boolean = false,
 ) {
     if (reasoningText.isBlank()) return
     var expanded by remember { mutableStateOf(false) }
@@ -771,17 +981,28 @@ fun CollapsibleThinkingPanel(
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Psychology,
-                        contentDescription = null,
-                        tint = StudioColors.Cyan,
-                        modifier = Modifier.size(15.dp),
-                    )
+                    if (isStreaming) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(13.dp),
+                            strokeWidth = 1.8.dp,
+                            color = StudioColors.Cyan,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Psychology,
+                            contentDescription = null,
+                            tint = StudioColors.Cyan,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
                     Text(
                         text = "$title (${reasoningText.length} chars)",
                         style = MaterialTheme.typography.labelSmall,
                         color = StudioColors.Cyan,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
                 Icon(
@@ -800,6 +1021,19 @@ fun CollapsibleThinkingPanel(
                         fontSize = 11.sp,
                     ),
                     color = StudioColors.TextSecondary,
+                )
+            } else if (isStreaming) {
+                Spacer(Modifier.height(4.dp))
+                val tail = reasoningText.replace('\n', ' ').trim().takeLast(96)
+                Text(
+                    text = if (reasoningText.length > 96) "…$tail" else tail,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.5.sp,
+                    ),
+                    color = StudioColors.TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }

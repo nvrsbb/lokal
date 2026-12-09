@@ -287,6 +287,14 @@ private fun QaOutputsPane(
         tokensPerSecond = state.tokensPerSecond,
         promptTokens = state.lastPromptTokens,
         completionTokens = state.lastCompletionTokens,
+        livePhase = state.livePhase,
+        runStartedEpochMs = state.runStartedEpochMs,
+        lastEventEpochMs = state.lastEventEpochMs,
+        engineLogs = state.engineLogs,
+        onCopyLogs = { logsText ->
+            copyToClipboard(context, "Lokal QA Engine Log", logsText)
+            onShowMessage("Copied engine log to clipboard")
+        },
     )
 
     // Patched v2 Prompt
@@ -338,6 +346,7 @@ private fun QaOutputsPane(
             CollapsibleThinkingPanel(
                 title = "Stage 4 QA Reasoning",
                 reasoningText = state.qaReasoning,
+                isStreaming = state.isRunningQa && state.qaAuditText.isBlank(),
             )
 
             if (state.qaPatchedPrompt.isBlank()) {

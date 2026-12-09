@@ -129,6 +129,47 @@ class BigMoeClientTest {
     }
 
     @Test
+    fun streamChatCompletionIgnoresJsonNullDeltaFieldsAndEmitsFinish() = runTest {
+        val sse = buildString {
+            appendLine("""data: {"choices":[{"delta":{"reasoning_content":"Inspecting subject.","content":null},"finish_reason":null}]}""")
+            appendLine("""data: {"choices":[{"delta":{"reasoning_content":" Checking fabric.","content":null},"finish_reason":null}]}""")
+            appendLine("""data: {"choices":[{"delta":{"reasoning_content":null,"content":"Section 1: Subject"},"finish_reason":null}]}""")
+            appendLine("""data: {"choices":[{"delta":{"reasoning_content":null,"content":" details."},"finish_reason":"stop"}]}""")
+            appendLine("data: [DONE]")
+        }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(sse),
+        )
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":"ok"}"""))
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"version":"0.53.0","state":"ready","error":null,"model":{"name":"Qwen4.gguf","vision":true}}""",
+            ),
+        )
+
+        val cfg = EngineConfig(baseUrl = server.url("/").toString(), apiKey = "k")
+        val events = client.streamChatCompletion(
+            cfg,
+            listOf(ChatMessage.text("user", "hi")),
+            ReasoningEffort.LOW,
+            256,
+        ).toList()
+
+        val reasoning = events.filterIsInstance<StreamEvent.ReasoningDelta>().joinToString("") { it.text }
+        val content = events.filterIsInstance<StreamEvent.ContentDelta>().joinToString("") { it.text }
+        assertEquals("Inspecting subject. Checking fabric.", reasoning)
+        assertEquals("Section 1: Subject details.", content)
+        assertTrue(events.any { it is StreamEvent.HttpConnected })
+        assertEquals("stop", events.filterIsInstance<StreamEvent.Finish>().single().reason)
+
+        val status = client.fetchServerStatus(cfg)
+        assertEquals(null, status.errorMessage)
+    }
+
+    @Test
     fun cancelSendsJsonContentTypeRequiredByBigMoeOnEdge() = runTest {
         server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
         val cfg = EngineConfig(baseUrl = server.url("/").toString(), apiKey = "k")

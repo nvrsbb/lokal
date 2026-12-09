@@ -17,6 +17,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
@@ -52,9 +53,11 @@ data class ChatMessage(
 
 /** Streaming events emitted during BigMoeOnEdge generation. */
 sealed interface StreamEvent {
+    data class HttpConnected(val code: Int, val latencyMs: Long) : StreamEvent
     data class Prefill(val progress: PrefillProgress) : StreamEvent
     data class ReasoningDelta(val text: String) : StreamEvent
     data class ContentDelta(val text: String) : StreamEvent
+    data class Finish(val reason: String) : StreamEvent
     data class UsageStats(
         val promptTokens: Int,
         val completionTokens: Int,
@@ -270,9 +273,9 @@ class BigMoeClient(
                 val localArr = root["local"] as? JsonArray ?: return@runCatching emptyList()
                 localArr.mapNotNull { el ->
                     val obj = el as? JsonObject ?: return@mapNotNull null
-                    val name = obj["name"]?.jsonPrimitive?.content.orEmpty()
-                    val path = obj["path"]?.jsonPrimitive?.content.orEmpty()
-                    val role = obj["role"]?.jsonPrimitive?.content.orEmpty()
+                    val name = obj.stringOrNull("name").orEmpty()
+                    val path = obj.stringOrNull("path").orEmpty()
+                    val role = obj.stringOrNull("role").orEmpty()
                     val isProjector = role.equals("projector", ignoreCase = true) ||
                         name.contains("mmproj", ignoreCase = true)
                     if (isProjector && path.isNotBlank()) {
@@ -371,6 +374,9 @@ class BigMoeClient(
                             ?: "HTTP ${response.code}: ${response.message}"
                         throw IOException(parsedErr)
                     }
+                    val connectMs = ((System.nanoTime() - startTimeNs) / 1_000_000L).coerceAtLeast(0L)
+                    trySend(StreamEvent.HttpConnected(response.code, connectMs))
+
                     val source: BufferedSource = response.body?.source()
                         ?: throw IOException("Empty response stream from BigMoeOnEdge")
 
@@ -389,16 +395,18 @@ class BigMoeClient(
 
                         // In-stream error chunk (BigMoeOnEdge server-api.md)
                         root["error"]?.let { errEl ->
-                            val msg = if (errEl is JsonObject) {
-                                errEl["message"]?.jsonPrimitive?.content ?: errEl.toString()
-                            } else {
-                                errEl.toString()
+                            val msg = when (errEl) {
+                                is JsonObject -> errEl.stringOrNull("message") ?: errEl.toString()
+                                is JsonPrimitive -> errEl.contentOrNull
+                                else -> errEl.toString()
                             }
-                            throw IOException(msg)
+                            if (!msg.isNullOrBlank()) {
+                                throw IOException(msg)
+                            }
                         }
 
                         // Prompt prefill progress (return_progress: true)
-                        root["prompt_progress"]?.jsonObject?.let { prog ->
+                        (root["prompt_progress"] as? JsonObject)?.let { prog ->
                             val progress = PrefillProgress(
                                 total = prog["total"]?.jsonPrimitive?.intOrNull ?: 0,
                                 cache = prog["cache"]?.jsonPrimitive?.intOrNull ?: 0,
@@ -408,22 +416,28 @@ class BigMoeClient(
                             trySend(StreamEvent.Prefill(progress))
                         }
 
-                        // Reasoning + Content deltas
+                        // Reasoning + Content deltas (must use contentOrNull so JSON null never becomes "null")
                         val choices = root["choices"] as? JsonArray
-                        val delta = choices?.firstOrNull()?.jsonObject?.get("delta") as? JsonObject
+                        val firstChoice = choices?.firstOrNull() as? JsonObject
+                        val delta = firstChoice?.get("delta") as? JsonObject
                         if (delta != null) {
-                            val reasoning = delta["reasoning_content"]?.jsonPrimitive?.content
+                            val reasoning = delta.stringOrNull("reasoning_content")
+                                ?: delta.stringOrNull("reasoning")
                             if (!reasoning.isNullOrEmpty()) {
                                 if (firstContentNs == 0L) firstContentNs = System.nanoTime()
                                 completionChunks++
                                 trySend(StreamEvent.ReasoningDelta(reasoning))
                             }
-                            val content = delta["content"]?.jsonPrimitive?.content
+                            val content = delta.stringOrNull("content")
                             if (!content.isNullOrEmpty()) {
                                 if (firstContentNs == 0L) firstContentNs = System.nanoTime()
                                 completionChunks++
                                 trySend(StreamEvent.ContentDelta(content))
                             }
+                        }
+                        val finishReason = firstChoice?.stringOrNull("finish_reason")
+                        if (!finishReason.isNullOrBlank()) {
+                            trySend(StreamEvent.Finish(finishReason))
                         }
 
                         // Usage / timings summary
@@ -537,17 +551,17 @@ class BigMoeClient(
 
         val host = obj["host"] as? JsonObject
         val model = obj["model"] as? JsonObject
-        val state = obj["state"]?.jsonPrimitive?.content ?: "unknown"
-        val err = obj["error"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+        val state = obj.stringOrNull("state") ?: "unknown"
+        val err = obj.stringOrNull("error")?.takeIf { it.isNotBlank() }
 
         return ServerStatus(
             reachable = true,
             state = state,
-            version = obj["version"]?.jsonPrimitive?.content.orEmpty(),
-            modelName = model?.get("name")?.jsonPrimitive?.content.orEmpty(),
-            arch = model?.get("arch")?.jsonPrimitive?.content.orEmpty(),
+            version = obj.stringOrNull("version").orEmpty(),
+            modelName = model?.stringOrNull("name").orEmpty(),
+            arch = model?.stringOrNull("arch").orEmpty(),
             visionEnabled = model?.get("vision")?.jsonPrimitive?.booleanOrNull ?: false,
-            projectorName = model?.get("projector")?.jsonPrimitive?.content.orEmpty(),
+            projectorName = model?.stringOrNull("projector").orEmpty(),
             streamingEnabled = model?.get("streaming")?.jsonPrimitive?.booleanOrNull ?: false,
             nCtx = model?.get("n_ctx")?.jsonPrimitive?.intOrNull ?: 0,
             ramTotalMib = host?.get("ram_total_mib")?.jsonPrimitive?.intOrNull ?: 0,
@@ -563,13 +577,17 @@ class BigMoeClient(
         val direct = obj["error"]
         return when (direct) {
             is JsonPrimitive -> {
-                val code = obj["code"]?.jsonPrimitive?.content
-                if (code != null) "${direct.content} ($code)" else direct.content
+                val msg = direct.contentOrNull ?: return body.take(200)
+                val code = obj.stringOrNull("code")
+                if (code != null) "$msg ($code)" else msg
             }
-            is JsonObject -> direct["message"]?.jsonPrimitive?.content ?: direct.toString()
+            is JsonObject -> direct.stringOrNull("message") ?: direct.toString()
             else -> body.take(200)
         }
     }
+
+    private fun JsonObject.stringOrNull(key: String): String? =
+        (this[key] as? JsonPrimitive)?.contentOrNull
 
     private fun Request.Builder.applyAuth(config: EngineConfig): Request.Builder {
         val key = config.apiKey.trim()

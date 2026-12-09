@@ -446,6 +446,14 @@ private fun OutputResultsPane(
         tokensPerSecond = state.tokensPerSecond,
         promptTokens = state.lastPromptTokens,
         completionTokens = state.lastCompletionTokens,
+        livePhase = state.livePhase,
+        runStartedEpochMs = state.runStartedEpochMs,
+        lastEventEpochMs = state.lastEventEpochMs,
+        engineLogs = state.engineLogs,
+        onCopyLogs = { logsText ->
+            copyToClipboard(context, "Lokal Engine Log", logsText)
+            onShowMessage("Copied engine log to clipboard")
+        },
     )
 
     if (state.errorMessage != null) {
@@ -513,6 +521,8 @@ private fun OutputResultsPane(
             CollapsibleThinkingPanel(
                 title = "Stage 3 Reasoning Trace",
                 reasoningText = state.stage3Reasoning,
+                isStreaming = state.stage == com.lokal.studio.model.PipelineStage.STAGE3_COMPILE &&
+                    state.compiledPrompt.isBlank(),
             )
 
             if (state.compiledPrompt.isBlank()) {
@@ -562,6 +572,8 @@ private fun OutputResultsPane(
             CollapsibleThinkingPanel(
                 title = "Stage 2 Reasoning Trace",
                 reasoningText = state.stage2Reasoning,
+                isStreaming = state.stage == com.lokal.studio.model.PipelineStage.STAGE2_ASSESSMENT &&
+                    state.stage2Assessment.isBlank(),
             )
             if (state.stage2Assessment.isBlank()) {
                 Text(

@@ -37,6 +37,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.time.Instant
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 data class StudioUiState(
     val activeTab: StudioTab = StudioTab.STUDIO,
@@ -71,6 +74,13 @@ data class StudioUiState(
     val tokensPerSecond: Double? = null,
     val lastPromptTokens: Int = 0,
     val lastCompletionTokens: Int = 0,
+    val runStartedEpochMs: Long = 0L,
+    val decodeStartedEpochMs: Long = 0L,
+    val lastEventEpochMs: Long = 0L,
+    val livePhase: String = "",
+    val liveChunks: Int = 0,
+    val liveChars: Int = 0,
+    val engineLogs: List<String> = emptyList(),
     val errorMessage: String? = null,
     val toastMessage: String? = null,
 
@@ -505,6 +515,23 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private val logTimeFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
+
+    fun clearEngineLogs() {
+        _uiState.update { it.copy(engineLogs = emptyList()) }
+    }
+
+    private fun appendLog(message: String) {
+        val now = System.currentTimeMillis()
+        val stamped = "[${LocalTime.now().format(logTimeFmt)}] $message"
+        _uiState.update { st ->
+            st.copy(
+                lastEventEpochMs = now,
+                engineLogs = (st.engineLogs + stamped).takeLast(120),
+            )
+        }
+    }
+
     /** Executes Stage 1 -> Stage 2 -> Stage 3 on local BigMoeOnEdge with KV-prefix reuse. */
     fun runStudioPipeline() {
         if (_uiState.value.isBusy) return
@@ -516,6 +543,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         activeRunJob?.cancel()
         activeRunJob = viewModelScope.launch {
+            val runStart = System.currentTimeMillis()
             try {
                 _uiState.update {
                     it.copy(
@@ -528,6 +556,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         compiledPrompt = "",
                         validationReport = ValidationReport(),
                         tokensPerSecond = null,
+                        lastPromptTokens = 0,
+                        lastCompletionTokens = 0,
+                        runStartedEpochMs = runStart,
+                        decodeStartedEpochMs = 0L,
+                        lastEventEpochMs = runStart,
+                        livePhase = "Preparing media frames...",
+                        liveChunks = 0,
+                        liveChars = 0,
+                        engineLogs = emptyList(),
                     )
                 }
 
@@ -536,6 +573,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 val labels = PromptCompiler.assignReferenceLabels(readyAssets)
                 val config = _uiState.value.config
                 val visualParts = buildInterleavedVisualParts(readyAssets, labels, config.maxVisionSlots)
+                val imgCount = visualParts.count { it is ContentPart.ImageDataUri }
+                val totalKb = readyAssets.flatMap { it.frames }.sumOf { it.byteSize } / 1024
+                appendLog("Stage 1: Ready ($imgCount frame(s), ${totalKb} KB, max ${config.imageMaxLongEdge}px)")
 
                 if (config.singlePassFastMode) {
                     val promptText = PromptCompiler.buildSinglePassText(
@@ -555,45 +595,41 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         ChatMessage.text("system", PromptCompiler.STUDIO_SYSTEM_PROMPT),
                         ChatMessage("user", userParts),
                     )
-                    _uiState.update { it.copy(stage = PipelineStage.STAGE3_COMPILE) }
+                    _uiState.update {
+                        it.copy(
+                            stage = PipelineStage.STAGE3_COMPILE,
+                            livePhase = "Connecting to BigMoeOnEdge...",
+                        )
+                    }
+                    val maxTok = config.maxTokensStage2 + config.maxTokensStage3
+                    appendLog("Fast Pass: POST /v1/chat/completions ($imgCount img, think=${config.stage2Reasoning.apiValue}, max=$maxTok)")
 
                     val rawContent = StringBuilder()
                     val rawThink = StringBuilder()
-                    client.streamChatCompletion(
+                    collectStreamWithLogs(
+                        stageTag = "Fast Pass",
                         config = config,
                         messages = messages,
                         reasoningEffort = config.stage2Reasoning,
-                        maxTokens = config.maxTokensStage2 + config.maxTokensStage3,
-                    ).collect { ev ->
-                        when (ev) {
-                            is StreamEvent.Prefill -> _uiState.update { it.copy(prefillProgress = ev.progress) }
-                            is StreamEvent.ReasoningDelta -> {
-                                rawThink.append(ev.text)
-                                _uiState.update { it.copy(stage3Reasoning = rawThink.toString()) }
-                            }
-                            is StreamEvent.ContentDelta -> {
-                                rawContent.append(ev.text)
-                                val (audit, compiled) = PromptCompiler.splitByDelimiter(
-                                    rawContent.toString(),
-                                    "===FINAL_PROMPT===",
-                                )
-                                _uiState.update {
-                                    it.copy(
-                                        stage2Assessment = audit,
-                                        compiledPrompt = compiled,
-                                    )
-                                }
-                            }
-                            is StreamEvent.UsageStats -> _uiState.update {
+                        maxTokens = maxTok,
+                        onReasoning = { delta ->
+                            rawThink.append(delta)
+                            _uiState.update { it.copy(stage3Reasoning = rawThink.toString()) }
+                        },
+                        onContent = { delta ->
+                            rawContent.append(delta)
+                            val (audit, compiled) = PromptCompiler.splitByDelimiter(
+                                rawContent.toString(),
+                                "===FINAL_PROMPT===",
+                            )
+                            _uiState.update {
                                 it.copy(
-                                    lastPromptTokens = ev.promptTokens,
-                                    lastCompletionTokens = ev.completionTokens,
-                                    tokensPerSecond = ev.tokensPerSecond,
+                                    stage2Assessment = audit,
+                                    compiledPrompt = compiled,
                                 )
                             }
-                            StreamEvent.Done -> Unit
-                        }
-                    }
+                        },
+                    )
                     finalizeCompiledPrompt(snapshot)
                 } else {
                     // 2-Pass Pipeline with KV-Prefix Reuse (images prefilled ONLY ONCE!)
@@ -614,35 +650,30 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         stage2UserMessage,
                     )
 
-                    _uiState.update { it.copy(stage = PipelineStage.STAGE2_ASSESSMENT) }
+                    _uiState.update {
+                        it.copy(
+                            stage = PipelineStage.STAGE2_ASSESSMENT,
+                            livePhase = "Sending frames to BigMoeOnEdge...",
+                        )
+                    }
+                    appendLog("Stage 2: POST /v1/chat/completions ($imgCount img, think=${config.stage2Reasoning.apiValue}, max=${config.maxTokensStage2})")
                     val s2Content = StringBuilder()
                     val s2Think = StringBuilder()
-                    client.streamChatCompletion(
+                    collectStreamWithLogs(
+                        stageTag = "Stage 2",
                         config = config,
                         messages = stage2Messages,
                         reasoningEffort = config.stage2Reasoning,
                         maxTokens = config.maxTokensStage2,
-                    ).collect { ev ->
-                        when (ev) {
-                            is StreamEvent.Prefill -> _uiState.update { it.copy(prefillProgress = ev.progress) }
-                            is StreamEvent.ReasoningDelta -> {
-                                s2Think.append(ev.text)
-                                _uiState.update { it.copy(stage2Reasoning = s2Think.toString()) }
-                            }
-                            is StreamEvent.ContentDelta -> {
-                                s2Content.append(ev.text)
-                                _uiState.update { it.copy(stage2Assessment = s2Content.toString()) }
-                            }
-                            is StreamEvent.UsageStats -> _uiState.update {
-                                it.copy(
-                                    lastPromptTokens = ev.promptTokens,
-                                    lastCompletionTokens = ev.completionTokens,
-                                    tokensPerSecond = ev.tokensPerSecond,
-                                )
-                            }
-                            StreamEvent.Done -> Unit
-                        }
-                    }
+                        onReasoning = { delta ->
+                            s2Think.append(delta)
+                            _uiState.update { it.copy(stage2Reasoning = s2Think.toString()) }
+                        },
+                        onContent = { delta ->
+                            s2Content.append(delta)
+                            _uiState.update { it.copy(stage2Assessment = s2Content.toString()) }
+                        },
+                    )
 
                     // Stage 3 continues the exact same prefix so BigMoeOnEdge reuses the vision KV cache!
                     val stage3Text = PromptCompiler.buildStage3CompileText(
@@ -666,51 +697,196 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         it.copy(
                             stage = PipelineStage.STAGE3_COMPILE,
                             prefillProgress = PrefillProgress(),
+                            decodeStartedEpochMs = 0L,
+                            livePhase = "Reusing KV cache for Stage 3...",
+                            liveChunks = 0,
+                            liveChars = 0,
                         )
                     }
+                    appendLog("Stage 3: POST /v1/chat/completions (KV prefix reuse, think=${config.stage3Reasoning.apiValue}, max=${config.maxTokensStage3})")
                     val s3Content = StringBuilder()
                     val s3Think = StringBuilder()
-                    client.streamChatCompletion(
+                    collectStreamWithLogs(
+                        stageTag = "Stage 3",
                         config = config,
                         messages = stage3Messages,
                         reasoningEffort = config.stage3Reasoning,
                         maxTokens = config.maxTokensStage3,
-                    ).collect { ev ->
-                        when (ev) {
-                            is StreamEvent.Prefill -> _uiState.update { it.copy(prefillProgress = ev.progress) }
-                            is StreamEvent.ReasoningDelta -> {
-                                s3Think.append(ev.text)
-                                _uiState.update { it.copy(stage3Reasoning = s3Think.toString()) }
+                        onReasoning = { delta ->
+                            s3Think.append(delta)
+                            _uiState.update { it.copy(stage3Reasoning = s3Think.toString()) }
+                        },
+                        onContent = { delta ->
+                            s3Content.append(delta)
+                            _uiState.update {
+                                it.copy(compiledPrompt = PromptCompiler.stripMarkdownFence(s3Content.toString()))
                             }
-                            is StreamEvent.ContentDelta -> {
-                                s3Content.append(ev.text)
-                                _uiState.update {
-                                    it.copy(compiledPrompt = PromptCompiler.stripMarkdownFence(s3Content.toString()))
-                                }
-                            }
-                            is StreamEvent.UsageStats -> _uiState.update {
-                                it.copy(
-                                    lastPromptTokens = ev.promptTokens,
-                                    lastCompletionTokens = ev.completionTokens,
-                                    tokensPerSecond = ev.tokensPerSecond,
-                                )
-                            }
-                            StreamEvent.Done -> Unit
-                        }
-                    }
+                        },
+                    )
                     finalizeCompiledPrompt(snapshot)
                 }
             } catch (_: CancellationException) {
-                _uiState.update { it.copy(stage = PipelineStage.IDLE, toastMessage = "Generation stopped") }
+                appendLog("Cancelled by user")
+                _uiState.update {
+                    it.copy(
+                        stage = PipelineStage.IDLE,
+                        livePhase = "Stopped",
+                        toastMessage = "Generation stopped",
+                    )
+                }
             } catch (e: Exception) {
+                val msg = e.message ?: "Inference error on BigMoeOnEdge"
+                appendLog("ERROR: $msg")
                 _uiState.update {
                     it.copy(
                         stage = PipelineStage.ERROR,
-                        errorMessage = e.message ?: "Inference error on BigMoeOnEdge",
+                        livePhase = "Error",
+                        errorMessage = msg,
                     )
                 }
             }
         }
+    }
+
+    private suspend fun collectStreamWithLogs(
+        stageTag: String,
+        config: EngineConfig,
+        messages: List<ChatMessage>,
+        reasoningEffort: com.lokal.studio.model.ReasoningEffort,
+        maxTokens: Int,
+        onReasoning: (String) -> Unit,
+        onContent: (String) -> Unit,
+    ) {
+        var prefillStartedLogged = false
+        var prefillDoneLogged = false
+        var thinkingLogged = false
+        var outputLogged = false
+        var decodeStartMs = 0L
+        var chunks = 0
+        var chars = 0
+        var lastFinishReason: String? = null
+
+        client.streamChatCompletion(
+            config = config,
+            messages = messages,
+            reasoningEffort = reasoningEffort,
+            maxTokens = maxTokens,
+        ).collect { ev ->
+            val now = System.currentTimeMillis()
+            when (ev) {
+                is StreamEvent.HttpConnected -> {
+                    appendLog("$stageTag: Stream connected (HTTP ${ev.code}, ${ev.latencyMs}ms)")
+                    _uiState.update {
+                        it.copy(
+                            lastEventEpochMs = now,
+                            livePhase = "Prefilling vision + prompt on Fold 6...",
+                        )
+                    }
+                }
+                is StreamEvent.Prefill -> {
+                    val p = ev.progress
+                    if (!prefillStartedLogged && p.total > 0) {
+                        prefillStartedLogged = true
+                        appendLog("$stageTag: Prefill started (${p.total} tokens, ${p.cache} cached)")
+                    }
+                    if (!prefillDoneLogged && p.total > 0 && p.fraction >= 1f) {
+                        prefillDoneLogged = true
+                        val sec = String.format(Locale.US, "%.1fs", p.timeMs / 1000.0)
+                        appendLog("$stageTag: Prefill complete ${p.cache + p.processed}/${p.total} (${p.cacheHitPercent}% KV hit, $sec)")
+                    }
+                    _uiState.update {
+                        it.copy(
+                            prefillProgress = p,
+                            lastEventEpochMs = now,
+                            livePhase = if (p.fraction < 1f) {
+                                "Prefilling ${p.cache + p.processed}/${p.total} tokens..."
+                            } else {
+                                "Prefill done — starting decode..."
+                            },
+                        )
+                    }
+                }
+                is StreamEvent.ReasoningDelta -> {
+                    if (decodeStartMs == 0L) decodeStartMs = now
+                    chunks++
+                    chars += ev.text.length
+                    if (!thinkingLogged) {
+                        thinkingLogged = true
+                        appendLog("$stageTag: Thinking started (streaming reasoning)")
+                    } else if (chunks % 30 == 0) {
+                        val sec = ((now - decodeStartMs) / 1000.0).coerceAtLeast(0.1)
+                        val estTps = String.format(Locale.US, "%.1f", (chars / 4.0) / sec)
+                        appendLog("$stageTag: Thinking... $chars chars (~$estTps tok/s)")
+                    }
+                    val liveTps = computeLiveTps(decodeStartMs, now, chars)
+                    onReasoning(ev.text)
+                    _uiState.update {
+                        it.copy(
+                            decodeStartedEpochMs = decodeStartMs,
+                            lastEventEpochMs = now,
+                            livePhase = "Thinking · $chars chars",
+                            liveChunks = chunks,
+                            liveChars = chars,
+                            tokensPerSecond = liveTps ?: it.tokensPerSecond,
+                        )
+                    }
+                }
+                is StreamEvent.ContentDelta -> {
+                    if (decodeStartMs == 0L) decodeStartMs = now
+                    chunks++
+                    chars += ev.text.length
+                    if (!outputLogged) {
+                        outputLogged = true
+                        appendLog("$stageTag: Streaming output text...")
+                    } else if (chunks % 30 == 0) {
+                        val sec = ((now - decodeStartMs) / 1000.0).coerceAtLeast(0.1)
+                        val estTps = String.format(Locale.US, "%.1f", (chars / 4.0) / sec)
+                        appendLog("$stageTag: Streaming output... $chars chars (~$estTps tok/s)")
+                    }
+                    val liveTps = computeLiveTps(decodeStartMs, now, chars)
+                    onContent(ev.text)
+                    _uiState.update {
+                        it.copy(
+                            decodeStartedEpochMs = decodeStartMs,
+                            lastEventEpochMs = now,
+                            livePhase = "Streaming output · $chars chars",
+                            liveChunks = chunks,
+                            liveChars = chars,
+                            tokensPerSecond = liveTps ?: it.tokensPerSecond,
+                        )
+                    }
+                }
+                is StreamEvent.Finish -> {
+                    lastFinishReason = ev.reason
+                }
+                is StreamEvent.UsageStats -> {
+                    val tpsText = ev.tokensPerSecond?.let { String.format(Locale.US, "%.1f tok/s", it) } ?: "n/a"
+                    val reasonNote = lastFinishReason?.let { ", finish=$it" }.orEmpty()
+                    appendLog("$stageTag: Done (${ev.promptTokens} in / ${ev.completionTokens} out, $tpsText$reasonNote)")
+                    _uiState.update {
+                        it.copy(
+                            lastEventEpochMs = now,
+                            lastPromptTokens = ev.promptTokens,
+                            lastCompletionTokens = ev.completionTokens,
+                            tokensPerSecond = ev.tokensPerSecond ?: it.tokensPerSecond,
+                        )
+                    }
+                }
+                StreamEvent.Done -> {
+                    if (lastFinishReason != null) {
+                        _uiState.update { it.copy(lastEventEpochMs = now) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun computeLiveTps(decodeStartMs: Long, nowMs: Long, totalChars: Int): Double? {
+        if (decodeStartMs <= 0L || totalChars < 8) return null
+        val elapsedSec = (nowMs - decodeStartMs) / 1000.0
+        if (elapsedSec < 0.8) return null
+        // ~4 characters per token on English/structured prompts gives a smooth live readout until server timings arrive
+        return (totalChars / 4.0) / elapsedSec
     }
 
     private fun finalizeCompiledPrompt(snapshot: StudioUiState) {
@@ -725,11 +901,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             )
             state.copy(
                 stage = PipelineStage.COMPLETED,
+                livePhase = "Completed (${cleaned.length} chars)",
                 compiledPrompt = cleaned,
                 validationReport = report,
                 qaOriginalPrompt = state.qaOriginalPrompt.ifBlank { cleaned },
             )
         }
+        appendLog("Pipeline complete — prompt ready")
     }
 
     /** Adds generated H3/Krea render image(s) or video clip(s) into the Stage 4 QA tray. */
@@ -808,6 +986,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         activeRunJob?.cancel()
         activeRunJob = viewModelScope.launch {
+            val runStart = System.currentTimeMillis()
             try {
                 _uiState.update {
                     it.copy(
@@ -819,6 +998,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         qaAuditText = "",
                         qaPatchedPrompt = "",
                         qaValidationReport = ValidationReport(),
+                        tokensPerSecond = null,
+                        runStartedEpochMs = runStart,
+                        decodeStartedEpochMs = 0L,
+                        lastEventEpochMs = runStart,
+                        livePhase = "Preparing Stage 4 QA comparison...",
+                        liveChunks = 0,
+                        liveChars = 0,
+                        engineLogs = emptyList(),
                     )
                 }
 
@@ -854,37 +1041,33 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     ChatMessage.text("system", PromptCompiler.STUDIO_SYSTEM_PROMPT),
                     ChatMessage("user", refParts + genParts + ContentPart.Text(qaText)),
                 )
+                val totalImg = (refParts + genParts).count { it is ContentPart.ImageDataUri }
+                val maxTok = cfg.maxTokensStage2 + cfg.maxTokensStage3
+                appendLog("Stage 4 QA: POST /v1/chat/completions ($totalImg img, think=${cfg.stage3Reasoning.apiValue}, max=$maxTok)")
 
                 val rawContent = StringBuilder()
                 val rawThink = StringBuilder()
-                client.streamChatCompletion(
+                collectStreamWithLogs(
+                    stageTag = "Stage 4 QA",
                     config = cfg,
                     messages = messages,
                     reasoningEffort = cfg.stage3Reasoning,
-                    maxTokens = cfg.maxTokensStage2 + cfg.maxTokensStage3,
-                ).collect { ev ->
-                    when (ev) {
-                        is StreamEvent.Prefill -> _uiState.update { it.copy(prefillProgress = ev.progress) }
-                        is StreamEvent.ReasoningDelta -> {
-                            rawThink.append(ev.text)
-                            _uiState.update { it.copy(qaReasoning = rawThink.toString()) }
+                    maxTokens = maxTok,
+                    onReasoning = { delta ->
+                        rawThink.append(delta)
+                        _uiState.update { it.copy(qaReasoning = rawThink.toString()) }
+                    },
+                    onContent = { delta ->
+                        rawContent.append(delta)
+                        val (audit, patched) = PromptCompiler.splitByDelimiter(
+                            rawContent.toString(),
+                            "===PATCHED_V2_PROMPT===",
+                        )
+                        _uiState.update {
+                            it.copy(qaAuditText = audit, qaPatchedPrompt = patched)
                         }
-                        is StreamEvent.ContentDelta -> {
-                            rawContent.append(ev.text)
-                            val (audit, patched) = PromptCompiler.splitByDelimiter(
-                                rawContent.toString(),
-                                "===PATCHED_V2_PROMPT===",
-                            )
-                            _uiState.update {
-                                it.copy(qaAuditText = audit, qaPatchedPrompt = patched)
-                            }
-                        }
-                        is StreamEvent.UsageStats -> _uiState.update {
-                            it.copy(tokensPerSecond = ev.tokensPerSecond)
-                        }
-                        StreamEvent.Done -> Unit
-                    }
-                }
+                    },
+                )
 
                 _uiState.update { st ->
                     val patched = PromptCompiler.stripMarkdownFence(st.qaPatchedPrompt)
@@ -898,18 +1081,31 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     st.copy(
                         isRunningQa = false,
                         stage = PipelineStage.COMPLETED,
+                        livePhase = "QA complete",
                         qaPatchedPrompt = patched,
                         qaValidationReport = report,
                     )
                 }
+                appendLog("Stage 4 QA complete — v2 patch ready")
             } catch (_: CancellationException) {
-                _uiState.update { it.copy(isRunningQa = false, stage = PipelineStage.IDLE, toastMessage = "QA stopped") }
+                appendLog("Stage 4 QA cancelled by user")
+                _uiState.update {
+                    it.copy(
+                        isRunningQa = false,
+                        stage = PipelineStage.IDLE,
+                        livePhase = "Stopped",
+                        toastMessage = "QA stopped",
+                    )
+                }
             } catch (e: Exception) {
+                val msg = e.message ?: "QA audit failed"
+                appendLog("QA ERROR: $msg")
                 _uiState.update {
                     it.copy(
                         isRunningQa = false,
                         stage = PipelineStage.ERROR,
-                        errorMessage = e.message ?: "QA audit failed",
+                        livePhase = "Error",
+                        errorMessage = msg,
                     )
                 }
             }
@@ -919,10 +1115,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun stopActiveRun() {
         activeRunJob?.cancel()
         activeRunJob = null
+        appendLog("Stopping generation (/api/cancel)...")
         viewModelScope.launch {
             client.cancelActiveGeneration(_uiState.value.config)
         }
-        _uiState.update { it.copy(stage = PipelineStage.IDLE, isRunningQa = false) }
+        _uiState.update { it.copy(stage = PipelineStage.IDLE, isRunningQa = false, livePhase = "Stopped") }
     }
 
     /** Phase 2 Winner Dataset Logging: persists current verified session to lokal_winners.jsonl. */
