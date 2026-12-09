@@ -1,4 +1,4 @@
-name: Build Lokal Prompt Studio APK
+name: Build & Release Lokal Prompt Studio APK
 
 on:
   push:
@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -24,15 +27,57 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Decode release signing keystore
+        if: github.event_name != 'pull_request' && secrets.RELEASE_KEYSTORE_BASE64 != ''
+        shell: bash
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/lokal-release.jks"
+
       - name: Run unit tests
         run: ./gradlew testDebugUnitTest --no-daemon
 
-      - name: Build debug APK
-        run: ./gradlew assembleDebug --no-daemon
+      - name: Build signed release APK
+        env:
+          RELEASE_KEYSTORE_PATH: ${{ runner.temp }}/lokal-release.jks
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          ./gradlew assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/LokalPromptStudio-Fold6-release.apk"
 
-      - name: Upload Fold 6 Debug APK
+      - name: Upload Release APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LokalPromptStudio-Fold6-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: LokalPromptStudio-Fold6-release-apk
+          path: ${{ runner.temp }}/LokalPromptStudio-Fold6-release.apk
           retention-days: 30
+
+      - name: Publish direct-download GitHub Release
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f "$RUNNER_TEMP/lokal-release.jks" ]; then
+            echo "::error::Missing RELEASE_KEYSTORE_BASE64 secret — refusing to publish unsigned/debug-signed release."
+            exit 1
+          fi
+          TAG="v0.2.${GITHUB_RUN_NUMBER}"
+          NOTES="$(git log -1 --pretty='format:%s (%h)')"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "$RUNNER_TEMP/LokalPromptStudio-Fold6-release.apk#LokalPromptStudio-Fold6-release.apk" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "$RUNNER_TEMP/LokalPromptStudio-Fold6-release.apk#LokalPromptStudio-Fold6-release.apk" \
+              --title "Lokal Prompt Studio $TAG (Fold 6 Release APK)" \
+              --notes "$NOTES — Signed with persistent release key (installs in-place over previous release builds without uninstalling)." \
+              --latest
+          fi
+
+      - name: Clean up keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/lokal-release.jks"

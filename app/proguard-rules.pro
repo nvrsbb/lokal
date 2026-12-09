@@ -1,4 +1,4 @@
-# Keep Kotlinx Serialization models
+# Keep Kotlinx Serialization models & generated serializers
 -keepattributes *Annotation*, InnerClasses
 -dontnote kotlinx.serialization.AnnotationsKt
 -keepclassmembers class kotlinx.serialization.json.** {
@@ -14,3 +14,11 @@
 -keepclasseswithmembers class com.lokal.studio.model.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+-keep class com.lokal.studio.model.** { *; }
+
+# Keep OkHttp / Okio optional platform classes quiet under R8
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**
