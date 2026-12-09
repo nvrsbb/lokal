@@ -305,7 +305,7 @@ private fun InputControlsPane(
                 ) {
                     Icon(Icons.Default.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.size(6.dp))
-                    Text("Add Images / Video")
+                    Text("Add Media", maxLines = 1)
                 }
                 if (state.target == PromptTarget.MINIMAX_H3_VIDEO) {
                     OutlinedButton(

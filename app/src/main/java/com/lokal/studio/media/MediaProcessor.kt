@@ -3,6 +3,7 @@ package com.lokal.studio.media
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -12,6 +13,7 @@ import androidx.exifinterface.media.ExifInterface
 import com.lokal.studio.model.EncodedFrame
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import kotlin.math.abs
 import kotlin.math.max
@@ -19,8 +21,8 @@ import kotlin.math.roundToInt
 
 /**
  * 100% on-device visual & video ingestion engine for Galaxy Z Fold 6.
- * Uses Android's native EXIF-aware decoder and Snapdragon hardware-accelerated
- * MediaMetadataRetriever (zero external ffmpeg binary needed).
+ * Uses Android's native ImageDecoder (EXIF + HEIC/WebP/JPEG + decode-time downscaling)
+ * and Snapdragon hardware-accelerated MediaMetadataRetriever (zero external ffmpeg binary needed).
  */
 class MediaProcessor(private val context: Context) {
 
@@ -41,7 +43,11 @@ class MediaProcessor(private val context: Context) {
         return uri.lastPathSegment?.substringAfterLast('/') ?: "asset"
     }
 
-    /** Loads an image URI, applies EXIF rotation, downscales to [maxLongEdge], and encodes as JPEG data URI. */
+    /**
+     * Loads an image URI (including Android Photo Picker content://media/picker/... URIs,
+     * Samsung HEIC, WebP, PNG, JPEG), applies EXIF rotation, downscales to [maxLongEdge],
+     * and encodes as an inline JPEG base64 data URI.
+     */
     suspend fun processImage(
         uri: Uri,
         label: String,
@@ -50,41 +56,63 @@ class MediaProcessor(private val context: Context) {
     ): EncodedFrame = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
 
-        // Read bounds first to avoid OOM on 200MP Fold/Samsung photos
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-            ?: error("Unable to open image URI: $uri")
+        // Primary path: Android ImageDecoder (API 29+) — single stream open, native EXIF & HEIC support,
+        // and decode-time downscaling so 50MP/200MP Samsung photos never spike RAM.
+        val bitmap: Bitmap = runCatching {
+            val source = ImageDecoder.createSource(resolver, uri)
+            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val w = info.size.width.coerceAtLeast(1)
+                val h = info.size.height.coerceAtLeast(1)
+                val longEdge = max(w, h)
+                if (longEdge > maxLongEdge) {
+                    val scale = maxLongEdge.toFloat() / longEdge.toFloat()
+                    decoder.setTargetSize(
+                        (w * scale).roundToInt().coerceAtLeast(1),
+                        (h * scale).roundToInt().coerceAtLeast(1),
+                    )
+                }
+            }
+        }.getOrElse {
+            // Fallback path: single-read ByteArray decode via BitmapFactory + ExifInterface
+            val rawBytes = resolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: error("Unable to open image URI: $uri")
+            require(rawBytes.isNotEmpty()) { "Selected image file is empty" }
 
-        val rawLong = max(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
-        var sampleSize = 1
-        while (rawLong / (sampleSize * 2) >= maxLongEdge) {
-            sampleSize *= 2
-        }
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+            val rawLong = max(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
+            var sampleSize = 1
+            while (rawLong / (sampleSize * 2) >= maxLongEdge) {
+                sampleSize *= 2
+            }
 
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        val decoded = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
-            ?: error("Failed to decode image bitmap")
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+                ?: error("Failed to decode image bitmap")
 
-        val orientation = resolver.openInputStream(uri)?.use { stream ->
-            runCatching {
-                ExifInterface(stream).getAttributeInt(
+            val orientation = runCatching {
+                ExifInterface(ByteArrayInputStream(rawBytes)).getAttributeInt(
                     ExifInterface.TAG_ORIENTATION,
                     ExifInterface.ORIENTATION_NORMAL,
                 )
             }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-        } ?: ExifInterface.ORIENTATION_NORMAL
 
-        val rotated = applyExifOrientation(decoded, orientation)
-        if (rotated !== decoded) decoded.recycle()
+            val rotated = applyExifOrientation(decoded, orientation)
+            if (rotated !== decoded) decoded.recycle()
+            val scaled = scaleDownIfNeeded(rotated, maxLongEdge)
+            if (scaled !== rotated) rotated.recycle()
+            scaled
+        }
 
-        val scaled = scaleDownIfNeeded(rotated, maxLongEdge)
-        if (scaled !== rotated) rotated.recycle()
+        val finalBitmap = scaleDownIfNeeded(bitmap, maxLongEdge)
+        if (finalBitmap !== bitmap) bitmap.recycle()
 
-        val encoded = encodeBitmapAsJpegDataUri(scaled, label, null, jpegQuality, 0f)
-        scaled.recycle()
+        val encoded = encodeBitmapAsJpegDataUri(finalBitmap, label, null, jpegQuality, 0f)
+        finalBitmap.recycle()
         encoded
     }
 
@@ -103,8 +131,16 @@ class MediaProcessor(private val context: Context) {
         jpegQuality: Int,
     ): VideoExtractionResult = withContext(Dispatchers.IO) {
         val retriever = MediaMetadataRetriever()
+        var pfdToClose: android.os.ParcelFileDescriptor? = null
         try {
-            retriever.setDataSource(context, uri)
+            runCatching {
+                retriever.setDataSource(context, uri)
+            }.getOrElse {
+                val pfd = context.contentResolver.openFileDescriptor(uri, "r")
+                    ?: error("Unable to open video URI: $uri")
+                pfdToClose = pfd
+                retriever.setDataSource(pfd.fileDescriptor)
+            }
             val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull()
                 ?.coerceAtLeast(100L)
@@ -160,6 +196,7 @@ class MediaProcessor(private val context: Context) {
             VideoExtractionResult(durationSec = durationSec, frames = frames)
         } finally {
             runCatching { retriever.release() }
+            runCatching { pfdToClose?.close() }
         }
     }
 

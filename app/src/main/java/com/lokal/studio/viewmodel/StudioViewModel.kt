@@ -361,7 +361,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             val merged = state.assets + newAssets
             val recommended = if (state.autoH3Mode) PromptCompiler.recommendH3Mode(merged) else state.h3Mode
             val nextKrea = if (merged.count { it.kind == AssetKind.IMAGE } >= 2) KreaMode.KREA_3_REF_EDIT else state.kreaMode
-            state.copy(assets = merged, h3Mode = recommended, kreaMode = nextKrea)
+            state.copy(assets = merged, h3Mode = recommended, kreaMode = nextKrea, errorMessage = null)
         }
 
         reprocessMediaAssets(targetIds = newAssets.map { it.id }.toSet())
