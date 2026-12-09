@@ -1,0 +1,27 @@
+# Gradle & Android build artifacts
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+captures/
+.cxx/
+.externalNativeBuild/
+
+# Keystores & local secrets
+*.jks
+*.keystore
+
+# Model files (never commit multi-GB GGUFs)
+*.gguf
+*.bin
+*.safetensors
+models/
+downloads/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*~
+*.swp
