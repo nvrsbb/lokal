@@ -9,9 +9,10 @@ captures/
 .cxx/
 .externalNativeBuild/
 
-# Keystores & local secrets
+# Keystores & local secrets (release keys stay untracked; dev-debug.keystore keeps CI debug upgrades consistent)
 *.jks
 *.keystore
+!app/dev-debug.keystore
 
 # Model files (never commit multi-GB GGUFs)
 *.gguf

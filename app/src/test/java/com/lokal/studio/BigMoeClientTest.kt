@@ -170,6 +170,42 @@ class BigMoeClientTest {
     }
 
     @Test
+    fun fetchProjectorsAndBindProjectorWorkAcrossFolders() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "models_dir": "/data/user/0/io.bigmoeonedge.app/files/models",
+                  "local": [
+                    {"name": "Qwen4-35B-A3B-Heretic-Q4_K_M.gguf", "path": "/data/models/Qwen4.gguf", "role": "model"},
+                    {"name": "mmproj-Qwen4-35B-A3B-Heretic-BF16.gguf", "path": "/storage/emulated/0/Download/mmproj-Qwen4-35B-A3B-Heretic-BF16.gguf", "role": "projector"}
+                  ]
+                }
+                """.trimIndent(),
+            ),
+        )
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"valid":true}"""))
+        server.enqueue(MockResponse().setResponseCode(202).setBody("""{"state":"loading"}"""))
+
+        val cfg = EngineConfig(baseUrl = server.url("/").toString(), apiKey = "fold6-key")
+        val projectors = client.fetchProjectors(cfg)
+        assertEquals(1, projectors.size)
+        assertEquals("mmproj-Qwen4-35B-A3B-Heretic-BF16.gguf", projectors.first().name)
+
+        val bound = client.bindProjector(cfg, projectors.first().path, reloadSession = true)
+        assertTrue(bound.isSuccess)
+
+        val modelsReq = server.takeRequest()
+        assertEquals("/api/models", modelsReq.path)
+        val putReq = server.takeRequest()
+        assertEquals("PUT", putReq.method)
+        assertEquals("/api/config", putReq.path)
+        assertTrue(putReq.body.readUtf8().contains("mmproj-Qwen4-35B-A3B-Heretic-BF16.gguf"))
+        val loadReq = server.takeRequest()
+        assertEquals("/api/session/load", loadReq.path)
+    }
+
+    @Test
     fun winnerLoggerRoundTripsJsonlRecords() = runTest {
         val tempFile = File.createTempFile("lokal_winners_", ".jsonl").apply { deleteOnExit() }
         tempFile.delete()

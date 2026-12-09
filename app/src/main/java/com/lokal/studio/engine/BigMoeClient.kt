@@ -1,5 +1,6 @@
 package com.lokal.studio.engine
 
+import com.lokal.studio.model.DiscoveredProjector
 import com.lokal.studio.model.EngineConfig
 import com.lokal.studio.model.PrefillProgress
 import com.lokal.studio.model.ReasoningEffort
@@ -251,6 +252,82 @@ class BigMoeClient(
                 httpClient.newCall(loadReq).execute().close()
             }
             "Reset BigMoeOnEdge settings to defaults"
+        }
+    }
+
+    /** Lists all mmproj vision projector GGUFs visible to BigMoeOnEdge (models dir + scan dirs like Downloads). */
+    suspend fun fetchProjectors(config: EngineConfig): List<DiscoveredProjector> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("${config.normalizedBaseUrl}/api/models")
+                .applyAuth(config)
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching emptyList()
+                val body = resp.body?.string().orEmpty()
+                val root = json.parseToJsonElement(body).jsonObject
+                val localArr = root["local"] as? JsonArray ?: return@runCatching emptyList()
+                localArr.mapNotNull { el ->
+                    val obj = el as? JsonObject ?: return@mapNotNull null
+                    val name = obj["name"]?.jsonPrimitive?.content.orEmpty()
+                    val path = obj["path"]?.jsonPrimitive?.content.orEmpty()
+                    val role = obj["role"]?.jsonPrimitive?.content.orEmpty()
+                    val isProjector = role.equals("projector", ignoreCase = true) ||
+                        name.contains("mmproj", ignoreCase = true)
+                    if (isProjector && path.isNotBlank()) {
+                        DiscoveredProjector(name = name.ifBlank { path.substringAfterLast('/') }, path = path)
+                    } else {
+                        null
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    /**
+     * Explicitly binds a vision projector (`mmproj`) path via `PUT /api/config` and reloads the session.
+     * Solves both cross-folder storage (e.g. Downloads vs internal models) and GGUF `general.name`
+     * header mismatches (e.g. stock Qwen4 mmproj paired with Qwen4 Heretic weights).
+     */
+    suspend fun bindProjector(
+        config: EngineConfig,
+        mmprojPath: String,
+        reloadSession: Boolean = true,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanPath = mmprojPath.trim()
+            require(cleanPath.isNotEmpty()) { "Projector path is empty" }
+            val payload = buildJsonObject {
+                put("values", buildJsonObject { put("mmproj", cleanPath) })
+            }
+            val putReq = Request.Builder()
+                .url("${config.normalizedBaseUrl}/api/config")
+                .applyAuth(config)
+                .put(payload.toString().toRequestBody(jsonMediaType))
+                .build()
+
+            httpClient.newCall(putReq).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    error(extractErrorMessage(body) ?: "PUT /api/config mmproj failed (HTTP ${resp.code})")
+                }
+            }
+
+            if (reloadSession) {
+                val loadReq = Request.Builder()
+                    .url("${config.normalizedBaseUrl}/api/session/load")
+                    .applyAuth(config)
+                    .post("{}".toRequestBody(jsonMediaType))
+                    .build()
+                httpClient.newCall(loadReq).execute().use { resp ->
+                    if (!resp.isSuccessful && resp.code != 202) {
+                        val body = resp.body?.string().orEmpty()
+                        error(extractErrorMessage(body) ?: "POST /api/session/load failed (HTTP ${resp.code})")
+                    }
+                }
+            }
+            "Paired ${cleanPath.substringAfterLast('/')} — reloading model with vision..."
         }
     }
 

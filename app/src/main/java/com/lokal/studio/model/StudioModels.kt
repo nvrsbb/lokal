@@ -149,6 +149,12 @@ data class ServerStatus(
         get() = reachable && state == "ready" && visionEnabled
 }
 
+/** Multimodal projector (mmproj) discovered in BigMoeOnEdge's models or scan directories. */
+data class DiscoveredProjector(
+    val name: String,
+    val path: String,
+)
+
 /** Live prompt prefill progress emitted by BigMoeOnEdge return_progress SSE chunks. */
 data class PrefillProgress(
     val total: Int = 0,

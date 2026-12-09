@@ -112,6 +112,84 @@ fun EngineSetupScreen(
             }
         }
 
+        // 1b. Vision Projector (mmproj) Discovery & One-Tap Explicit Binding
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            color = StudioColors.Surface,
+            border = BorderStroke(
+                1.dp,
+                if (status.visionEnabled) StudioColors.Emerald.copy(alpha = 0.45f) else StudioColors.Cyan.copy(alpha = 0.6f),
+            ),
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "VISION PROJECTOR (MMPROJ) PAIRING",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (status.visionEnabled) StudioColors.Emerald else StudioColors.Cyan,
+                )
+                Text(
+                    text = if (status.visionEnabled) {
+                        "Paired: ${status.projectorName.ifBlank { "mmproj active" }}. You can switch or re-bind below if needed."
+                    } else {
+                        "If your mmproj is in Downloads or has a header name mismatch with Qwen4 Heretic, BigMoeOnEdge won't auto-pair it. Bind it explicitly below (works across folders!):"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = StudioColors.TextSecondary,
+                )
+
+                if (state.discoveredProjectors.isNotEmpty()) {
+                    state.discoveredProjectors.forEach { proj ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = proj.name,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                    color = StudioColors.TextPrimary,
+                                )
+                                Text(
+                                    text = proj.path,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = StudioColors.TextSecondary,
+                                )
+                            }
+                            Button(
+                                onClick = { viewModel.bindProjector(proj.path) },
+                                enabled = status.reachable && !state.isCheckingServer,
+                                colors = ButtonDefaults.buttonColors(containerColor = StudioColors.Emerald),
+                            ) {
+                                Text("Pair", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = state.customMmprojPath,
+                    onValueChange = viewModel::setCustomMmprojPath,
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("Projector File Path on Fold 6") },
+                    placeholder = { Text("/storage/emulated/0/Download/mmproj-Qwen4-35B-A3B-Heretic-BF16.gguf") },
+                )
+                Button(
+                    onClick = { viewModel.bindProjector(state.customMmprojPath) },
+                    enabled = status.reachable && !state.isCheckingServer && state.customMmprojPath.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = StudioColors.Cyan),
+                ) {
+                    Text("Pair mmproj & Reload Model")
+                }
+            }
+        }
+
         // 2. Endpoint & Auth Settings (Loopback Only)
         Surface(
             modifier = Modifier.fillMaxWidth(),

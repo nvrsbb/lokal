@@ -22,6 +22,7 @@ import com.lokal.studio.model.PromptTarget
 import com.lokal.studio.model.ReferenceRole
 import com.lokal.studio.model.RetentionTag
 import com.lokal.studio.model.ServerStatus
+import com.lokal.studio.model.DiscoveredProjector
 import com.lokal.studio.model.StudioTab
 import com.lokal.studio.model.ValidationReport
 import com.lokal.studio.prompts.PromptCompiler
@@ -42,6 +43,8 @@ data class StudioUiState(
     val config: EngineConfig = EngineConfig(),
     val serverStatus: ServerStatus = ServerStatus(),
     val isCheckingServer: Boolean = false,
+    val discoveredProjectors: List<DiscoveredProjector> = emptyList(),
+    val customMmprojPath: String = "/storage/emulated/0/Download/mmproj-Qwen4-35B-A3B-Heretic-BF16.gguf",
 
     // Target & Mode
     val target: PromptTarget = PromptTarget.MINIMAX_H3_VIDEO,
@@ -234,8 +237,41 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun refreshServerStatus() {
         viewModelScope.launch {
             _uiState.update { it.copy(isCheckingServer = true) }
-            val status = client.fetchServerStatus(_uiState.value.config)
-            _uiState.update { it.copy(serverStatus = status, isCheckingServer = false) }
+            val cfg = _uiState.value.config
+            val status = client.fetchServerStatus(cfg)
+            val projectors = if (status.reachable) client.fetchProjectors(cfg) else emptyList()
+            _uiState.update { st ->
+                val bestPath = projectors.firstOrNull()?.path ?: st.customMmprojPath
+                st.copy(
+                    serverStatus = status,
+                    discoveredProjectors = projectors,
+                    customMmprojPath = bestPath,
+                    isCheckingServer = false,
+                )
+            }
+        }
+    }
+
+    fun setCustomMmprojPath(path: String) {
+        _uiState.update { it.copy(customMmprojPath = path) }
+    }
+
+    fun bindProjector(mmprojPath: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCheckingServer = true) }
+            val cfg = _uiState.value.config
+            val res = client.bindProjector(cfg, mmprojPath, reloadSession = true)
+            val status = client.fetchServerStatus(cfg)
+            _uiState.update {
+                it.copy(
+                    serverStatus = status,
+                    isCheckingServer = false,
+                    toastMessage = res.fold(
+                        onSuccess = { it },
+                        onFailure = { err -> "Projector bind failed: ${err.message}" },
+                    ),
+                )
+            }
         }
     }
 
